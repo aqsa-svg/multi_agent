@@ -1,0 +1,22 @@
+# LangGraph / LangChain ecosystem — let pip resolve compatible versions
+langgraph
+langchain
+langchain-core
+langchain-groq>=1.1.2        # active LLM provider (Groq / llama-3.1-8b-instant)
+langchain-google-genai       # optional: only needed if you switch back to Gemini
+google-genai          # replaces deprecated google-generativeai
+
+# GitHub & Docker
+PyGithub>=2.4.0
+docker>=7.1.0
+
+# API server
+fastapi>=0.115.0
+uvicorn>=0.32.0
+
+# Data / config
+pydantic>=2.9.2
+python-dotenv>=1.0.1
+
+# Testing (run by docker_agent via TEST_COMMAND="python -m pytest tests/ -v")
+pytest>=8.0
