@@ -74,6 +74,7 @@ def run_docker_container(
     working_dir: str = "/workspace",
     environment: dict | None = None,
     timeout_seconds: int = 120,
+    mount_dir: str = "",
 ) -> dict:
     """
     Run a shell command inside a fresh, isolated Docker container.
@@ -92,6 +93,10 @@ def run_docker_container(
                          inject (e.g. {'CI': '1'}).
         timeout_seconds: Maximum seconds to wait for the container to finish
                          before forcibly stopping it.
+        mount_dir:       Optional host directory to bind-mount into the
+                         container at `working_dir` (read-write).  This is how
+                         we make the project's source + tests available inside
+                         the container so pytest can run against real code.
 
     Returns:
         dict with keys:
@@ -105,6 +110,13 @@ def run_docker_container(
     client = _get_docker_client()
     container = None
 
+    # Build the volume mapping if a host directory was supplied.  Docker
+    # Desktop on Windows accepts native absolute paths (e.g. C:\Users\...).
+    volumes = {}
+    if mount_dir:
+        host_path = os.path.abspath(mount_dir)
+        volumes[host_path] = {"bind": working_dir, "mode": "rw"}
+
     try:
         # ------------------------------------------------------------------ #
         # Create the container without starting it so we can capture logs     #
@@ -116,6 +128,7 @@ def run_docker_container(
             command=["sh", "-c", command],  # wrap in shell for pipes/redirects
             working_dir=working_dir,
             environment=environment or {},
+            volumes=volumes or None,
             # Disable the network by default for security isolation.
             network_disabled=False,  # set True for stricter sandboxing
         )

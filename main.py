@@ -20,6 +20,15 @@ from __future__ import annotations
 import json
 import sys
 
+# Ensure UTF-8 console output on Windows so the pipeline never crashes on the
+# default cp1252 codec when printing box-drawing chars / ellipses, e.g. when
+# stdout is piped or redirected (`python main.py | tail`).
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except (AttributeError, ValueError):  # non-reconfigurable stream
+    pass
+
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage
 

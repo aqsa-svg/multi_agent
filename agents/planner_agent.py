@@ -4,8 +4,8 @@ agents/planner_agent.py
 planner_agent – the first node in the LangGraph pipeline.
 
 Responsibility:
-  Read the last HumanMessage from state["messages"], send it to Gemini, and
-  ask the LLM to decompose the request into an ordered list of atomic steps.
+  Read the last HumanMessage from state["messages"], send it to the Groq LLM,
+  and ask it to decompose the request into an ordered list of atomic steps.
 
 State mutations (partial dict returned):
   messages   – append the LLM's planning response as an AIMessage
@@ -29,7 +29,7 @@ load_dotenv()
 
 
 def _build_llm() -> ChatGroq:
-    """Instantiate the Gemini LLM used by the planner."""
+    """Instantiate the Groq LLM used by the planner."""
     return ChatGroq(
         model="llama-3.1-8b-instant",
         groq_api_key=os.getenv("GROQ_API_KEY"),
@@ -55,6 +55,29 @@ _SYSTEM_PROMPT = SystemMessage(
 )
 
 
+def parse_plan(plan_text: str) -> list[str]:
+    """
+    Parse a numbered-list plan from raw LLM text into a clean list of steps.
+
+    Pure function (no I/O) so it can be unit-tested without calling the LLM.
+    Accepts lines like "1. ...", "1) ...", "1 ...".  If no numbered lines are
+    found, falls back to treating every non-empty line as a step.
+    """
+    task_plan: list[str] = []
+    for line in plan_text.strip().splitlines():
+        stripped = line.strip()
+        if stripped and stripped[0].isdigit():
+            # Remove the leading "N. " prefix to store clean step text.
+            parts = stripped.split(maxsplit=1)
+            step_text = parts[1].lstrip(". )") if len(parts) > 1 else stripped
+            task_plan.append(step_text)
+
+    if not task_plan:
+        task_plan = [line.strip() for line in plan_text.splitlines() if line.strip()]
+
+    return task_plan
+
+
 def planner_agent(state: AgentState) -> dict:
     """
     LangGraph node function for the planner agent.
@@ -65,7 +88,6 @@ def planner_agent(state: AgentState) -> dict:
     Graph position: entry point → [github_agent, docker_agent] (parallel)
     """
     print(">>> planner_agent: calling Groq …", flush=True)
-    llm = _build_llm()
 
     # ------------------------------------------------------------------ #
     # Extract the task description from the last HumanMessage.            #
@@ -79,28 +101,19 @@ def planner_agent(state: AgentState) -> dict:
         task_description = "No task provided – please add a HumanMessage to state."
 
     # ------------------------------------------------------------------ #
-    # Call Gemini with the system prompt + user task.                      #
+    # Call the LLM with the system prompt + user task.                    #
+    # Wrapped in try/except so an LLM/network failure degrades gracefully #
+    # (single-step fallback plan) instead of crashing the whole graph.    #
     # ------------------------------------------------------------------ #
-    response = llm.invoke([_SYSTEM_PROMPT, HumanMessage(content=task_description)])
-    plan_text: str = response.content
-
-    # ------------------------------------------------------------------ #
-    # Parse the numbered list from the LLM response.                      #
-    # Each line that starts with a digit is a plan step.                  #
-    # ------------------------------------------------------------------ #
-    task_plan: list[str] = []
-    for line in plan_text.strip().splitlines():
-        stripped = line.strip()
-        # Accept lines like "1. ...", "1) ...", "1 ..."
-        if stripped and stripped[0].isdigit():
-            # Remove the leading "N. " prefix to store clean step text.
-            parts = stripped.split(maxsplit=1)
-            step_text = parts[1].lstrip(". )") if len(parts) > 1 else stripped
-            task_plan.append(step_text)
-
-    # Fallback: if parsing produced nothing, treat every non-empty line as a step.
-    if not task_plan:
-        task_plan = [line.strip() for line in plan_text.splitlines() if line.strip()]
+    try:
+        llm = _build_llm()
+        response = llm.invoke([_SYSTEM_PROMPT, HumanMessage(content=task_description)])
+        plan_text = response.content
+        task_plan = parse_plan(plan_text)
+    except Exception as exc:
+        print(f">>> planner_agent: LLM call failed ({exc}); using fallback plan.", flush=True)
+        plan_text = f"(LLM unavailable: {exc})"
+        task_plan = [task_description]
 
     # Append the planner's response to the shared message history.
     planner_message = AIMessage(

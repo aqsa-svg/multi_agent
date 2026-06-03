@@ -49,6 +49,37 @@ _SYSTEM_PROMPT = SystemMessage(
 )
 
 
+def parse_review_decision(raw_response: str) -> tuple[str, str, list[str]]:
+    """
+    Parse the reviewer LLM's reply into (decision, summary, issues).
+
+    Pure function (no I/O) so it can be unit-tested without calling the LLM.
+    The LLM is asked for a JSON object {decision, summary, issues}; this
+    extracts it robustly and guards the routing value:
+
+      - decision is forced to one of {"end", "retry"} (defaults to "end" so a
+        parse failure can never cause an infinite retry loop)
+      - if no valid JSON is found, falls back to keyword detection
+    """
+    decision = "end"   # safe default: don't loop forever on parse failure
+    summary = raw_response
+    issues: list[str] = []
+
+    try:
+        json_start = raw_response.index("{")
+        parsed = json.loads(raw_response[json_start:])
+        decision = parsed.get("decision", "end").lower().strip()
+        summary = parsed.get("summary", raw_response)
+        issues = parsed.get("issues", [])
+        if decision not in ("end", "retry"):
+            decision = "end"
+    except (ValueError, json.JSONDecodeError):
+        if "retry" in raw_response.lower():
+            decision = "retry"
+
+    return decision, summary, issues
+
+
 def reviewer_agent(state: AgentState) -> dict:
     """
     LangGraph node function for the reviewer agent.
@@ -60,13 +91,6 @@ def reviewer_agent(state: AgentState) -> dict:
     Graph position: [github_agent, docker_agent] → reviewer → END / planner
     """
     print(">>> reviewer_agent: calling Groq …", flush=True)
-    llm = ChatGroq(
-        model="llama-3.1-8b-instant",
-        groq_api_key=os.getenv("GROQ_API_KEY"),
-        temperature=0,
-        timeout=30,        # fail after 30s instead of hanging forever
-        max_retries=2,     # short TPM waits (~50ms) resolve on retry
-    )
 
     # Pull the relevant pieces from the now-merged state.
     task_plan = state.get("task_plan", [])
@@ -95,29 +119,29 @@ def reviewer_agent(state: AgentState) -> dict:
         content=f"Review the following pipeline run:\n\n```json\n{json.dumps(review_payload, indent=2)}\n```"
     )
 
-    response = llm.invoke([_SYSTEM_PROMPT, user_message])
-    raw_response: str = response.content
-
     # ------------------------------------------------------------------ #
-    # Parse the JSON the LLM was instructed to produce.                   #
+    # Call the LLM, then parse its JSON decision.  If the LLM call fails  #
+    # we fall back to a deterministic decision based on the test exit     #
+    # code, so the reviewer is robust even when the model is unavailable. #
     # ------------------------------------------------------------------ #
-    decision = "end"   # safe default: don't loop forever on parse failure
-    summary = raw_response
-    issues: list[str] = []
-
     try:
-        json_start = raw_response.index("{")
-        parsed = json.loads(raw_response[json_start:])
-        decision = parsed.get("decision", "end").lower().strip()
-        summary = parsed.get("summary", raw_response)
-        issues = parsed.get("issues", [])
-        # Guard: only accept known routing values.
-        if decision not in ("end", "retry"):
-            decision = "end"
-    except (ValueError, json.JSONDecodeError):
-        # If JSON parsing fails, fall back to keyword detection in raw text.
-        if "retry" in raw_response.lower():
-            decision = "retry"
+        llm = ChatGroq(
+            model="llama-3.1-8b-instant",
+            groq_api_key=os.getenv("GROQ_API_KEY"),
+            temperature=0,
+            timeout=30,        # fail after 30s instead of hanging forever
+            max_retries=2,     # short TPM waits (~50ms) resolve on retry
+        )
+        response = llm.invoke([_SYSTEM_PROMPT, user_message])
+        raw_response = response.content
+        decision, summary, issues = parse_review_decision(raw_response)
+    except Exception as exc:
+        # Deterministic fallback: tests passed (exit 0) → end, else retry.
+        exit_code = docker_output.get("exit_code", -1)
+        decision = "end" if exit_code == 0 else "retry"
+        summary = f"LLM review unavailable ({exc}); decided from exit_code={exit_code}."
+        issues = [] if exit_code == 0 else [f"Tests failed with exit_code={exit_code}"]
+        print(f">>> reviewer_agent: LLM call failed ({exc}); using exit-code fallback.", flush=True)
 
     # Build a nicely formatted review_result for human consumption.
     issues_text = "\n".join(f"  - {issue}" for issue in issues) if issues else "  None"
