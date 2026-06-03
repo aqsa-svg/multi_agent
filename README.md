@@ -36,7 +36,10 @@ the system:
                   ┌────────┴────────┐
               retry              end
                  ▼                 ▼
-          planner_agent           END
+        ┌──────────────────┐      END
+        │   fixer_agent    │  ← LLM patches failing code
+        └────────┬─────────┘
+                 └──► planner_agent (loops back to re-test)
 ```
 
 | Agent | Role | Tech |
@@ -45,6 +48,7 @@ the system:
 | `github_agent` | Connects to a repo, opens issues | PyGithub (deterministic) |
 | `docker_agent` | Runs the test command, captures output | Docker container **or** subprocess |
 | `reviewer_agent` | Judges results, routes end/retry | Groq LLM |
+| `fixer_agent` | Patches failing source code, then retries | Groq LLM |
 
 **Key LangGraph concepts demonstrated:** shared typed state with reducers,
 parallel fan-out / fan-in (automatic join barrier), conditional edges, and a
@@ -64,12 +68,38 @@ If Docker is requested but the daemon isn't reachable, the agent
 **automatically falls back to local** execution (it never crashes the run),
 and every result records which backend ran via an `execution_mode` field.
 
+### Self-healing (meaningful retries)
+
+When tests fail, the reviewer routes to `fixer_agent` instead of blindly
+re-running. The fixer reads the failing test output, looks at the offending
+source file, asks the LLM for a corrected version, and writes it back — *then*
+the pipeline loops back and re-tests against the patched code. This turns
+"retry" into a genuine self-healing loop, capped by `MAX_RETRIES`.
+
+For safety the fixer may only edit the single file named in `FIX_TARGET`
+(an allowlist) — never the tests, so it can't "cheat" by weakening them.
+
+**Try it:**
+
+```bash
+# 1. tell the fixer which file it may patch
+#    (.env)  FIX_TARGET=sample_app.py
+# 2. break it on purpose – change `add` in sample_app.py to `return a - b`
+# 3. run the pipeline and watch it heal:
+python main.py
+#    docker_agent  -> exit_code=1 [FAIL]
+#    reviewer      -> Decision: RETRY
+#    fixer_agent   -> Patched sample_app.py
+#    docker_agent  -> exit_code=0 [PASS]
+#    reviewer      -> Decision: END
+```
+
 ### Resilience
 
-LLM calls in the planner and reviewer are wrapped in error handling: if the
-model is unavailable, the planner uses a fallback plan and the reviewer
-decides deterministically from the test exit code — the pipeline degrades
-gracefully instead of crashing.
+LLM calls in the planner, reviewer, and fixer are wrapped in error handling:
+if the model is unavailable, the planner uses a fallback plan, the reviewer
+decides deterministically from the test exit code, and the fixer no-ops — the
+pipeline degrades gracefully instead of crashing.
 
 ## Setup
 
@@ -113,6 +143,7 @@ python -m pytest tests/ -v
 | `test_parsing.py` | planner plan-parsing & reviewer JSON-decision parsing |
 | `test_local_tools.py` | `run_local_command` stdout/stderr/exit_code contract |
 | `test_docker_agent.py` | docker_agent local-mode execution & output contract |
+| `test_fixer.py` | fixer_agent code-fence extraction |
 
 ## Project structure
 
@@ -120,14 +151,17 @@ python -m pytest tests/ -v
 agents/
   planner_agent.py     # LLM task planning
   github_agent.py      # GitHub integration
-  docker_agent.py      # test execution
+  docker_agent.py      # test execution (Docker or local)
   reviewer_agent.py    # result review + routing
+  fixer_agent.py       # self-healing: patches failing code
 tools/
   local_tools.py       # @tool wrapper for running shell commands
+  docker_tools.py      # @tool wrappers for Docker container execution
 state.py               # shared AgentState schema
 orchestrator.py        # builds the LangGraph graph
 main.py                # CLI entry point + FastAPI app
-tests/                 # sample test suite
+sample_app.py          # demo module the fixer repairs
+tests/                 # unit test suite
 ```
 
 ## Tech stack

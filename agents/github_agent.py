@@ -68,7 +68,11 @@ def github_agent(state: AgentState) -> dict:
         # yet know the test result here – the reviewer is the node that sees  #
         # both outputs and makes the pass/fail decision.                      #
         # ------------------------------------------------------------------ #
-        if os.getenv("GITHUB_OPEN_ISSUE", "false").lower() in ("true", "1", "yes"):
+        # Only open an issue on the FIRST pass (retries == 0).  On self-healing
+        # retry loops we skip issue creation so we don't spam a new issue every
+        # time the fixer triggers another attempt.
+        open_issue = os.getenv("GITHUB_OPEN_ISSUE", "false").lower() in ("true", "1", "yes")
+        if open_issue and state.get("retries", 0) == 0:
             task_plan = state.get("task_plan", [])
             body = "Automated pipeline run.\n\nPlanned steps:\n" + "\n".join(
                 f"- {s}" for s in task_plan

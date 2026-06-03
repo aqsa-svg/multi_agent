@@ -38,9 +38,12 @@ Key LangGraph concepts illustrated here:
 
 from __future__ import annotations
 
+import os
+
 from langgraph.graph import END, StateGraph
 
 from agents.docker_agent import docker_agent
+from agents.fixer_agent import fixer_agent
 from agents.github_agent import github_agent
 from agents.planner_agent import planner_agent
 from agents.reviewer_agent import reviewer_agent
@@ -49,12 +52,12 @@ from state import AgentState
 
 # Maximum number of reviewer passes before we force the graph to stop.
 # Each full loop (planner → agents → reviewer) increments state["retries"].
-# 1 means: a single run, then terminate no matter what the reviewer decides.
-# This is the safety valve that prevents an infinite retry loop when the
-# underlying failure (e.g. a failing test suite) can't be fixed by retrying.
-# Bump this to 2+ if you later add logic that actually changes behaviour
-# between attempts (otherwise retrying just re-runs the same failing steps).
-MAX_RETRIES = 1
+# Because the retry path now runs fixer_agent (which patches the failing
+# source before re-running the tests), retrying actually changes behaviour –
+# so a cap of 3 gives the self-healing loop a few attempts to converge while
+# still guaranteeing the graph can never spin forever.
+# Override with the MAX_RETRIES env var.
+MAX_RETRIES = int(os.getenv("MAX_RETRIES", "3"))
 
 
 # --------------------------------------------------------------------------- #
@@ -70,16 +73,17 @@ def decide_next_node(state: AgentState) -> str:
     (or the END sentinel string).
 
     Routing logic:
-      "retry" AND retries < MAX_RETRIES → "planner_agent"  (re-run pipeline)
-      otherwise                          → END             (terminate the graph)
+      "retry" AND retries < MAX_RETRIES → "fixer_agent"  (patch code, re-run)
+      otherwise                          → END           (terminate the graph)
     """
     routing_key = state.get("next", "end")
     retries = state.get("retries", 0)
 
     if routing_key == "retry" and retries < MAX_RETRIES:
-        # Still under the retry budget → route back to planner for another pass.
-        print(f">>> decide_next_node: retry {retries}/{MAX_RETRIES} → planner_agent", flush=True)
-        return "planner_agent"
+        # Still under the retry budget → route to fixer_agent, which patches
+        # the failing code before the pipeline loops back to the planner.
+        print(f">>> decide_next_node: retry {retries}/{MAX_RETRIES} → fixer_agent", flush=True)
+        return "fixer_agent"
 
     # Either the run succeeded, or we've exhausted the retry budget → stop.
     print(f">>> decide_next_node: ending (next={routing_key}, retries={retries})", flush=True)
@@ -110,6 +114,7 @@ def build_graph() -> StateGraph:
     builder.add_node("github_agent", github_agent)
     builder.add_node("docker_agent", docker_agent)
     builder.add_node("reviewer_agent", reviewer_agent)
+    builder.add_node("fixer_agent", fixer_agent)
 
     # ------------------------------------------------------------------ #
     # Entry point                                                          #
@@ -152,10 +157,15 @@ def build_graph() -> StateGraph:
         decide_next_node,       # callable that inspects state and returns a key
         {
             # path_map: router return value → node name (or END)
-            "planner_agent": "planner_agent",  # retry path
-            END: END,                           # success / give-up path
+            "fixer_agent": "fixer_agent",  # retry path → patch code first
+            END: END,                       # success / give-up path
         },
     )
+
+    # After the fixer patches the failing source, loop back to the planner so
+    # the full pipeline (plan → github ∥ docker → review) re-runs against the
+    # corrected code.  This is what turns "retry" into genuine self-healing.
+    builder.add_edge("fixer_agent", "planner_agent")
 
     # compile() validates the graph structure (no orphan nodes, no missing
     # edges) and returns an optimised Runnable ready for invocation.

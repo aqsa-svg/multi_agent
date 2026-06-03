@@ -19,9 +19,9 @@ def test_end_decision_terminates():
     assert decide_next_node({"next": "end", "retries": 0}) == END
 
 
-def test_retry_under_cap_loops_back():
-    """next='retry' with retries below the cap routes back to the planner."""
-    assert decide_next_node({"next": "retry", "retries": 0}) == "planner_agent"
+def test_retry_under_cap_routes_to_fixer():
+    """next='retry' with retries below the cap routes to the self-healing fixer."""
+    assert decide_next_node({"next": "retry", "retries": 0}) == "fixer_agent"
 
 
 def test_retry_at_cap_terminates():
